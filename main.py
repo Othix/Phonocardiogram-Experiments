@@ -2,11 +2,13 @@ import numpy as np
 from numpy.ma.core import argmax
 from scipy.io import wavfile
 from scipy.fft import rfft, irfft, rfftfreq
-from scipy.signal import butter
+from scipy.signal import butter, ShortTimeFFT
+from scipy.signal.windows import hann
 import matplotlib.pyplot as plt
 
-(fs, data) = wavfile.read("./sound files/phonocomplet.wav")
-# (fs, data) = wavfile.read("./sound files/PCGBBenjamin.wav")
+# (fs, data) = wavfile.read("./sound files/phonocomplet.wav")
+(fs, data) = wavfile.read("./sound files/PCGBBenjamin.wav")
+# (fs, data) = wavfile.read("./sound files/PCGXAlexandre.wav")
 Ts = 1/fs
 t = np.arange(0, Ts*len(data), Ts)
 
@@ -26,7 +28,7 @@ data_fft_idx = rfftfreq(data.size, d=1/fs)
 # * Première approche calcul de BPM
 # On relève naïvement un seuil du pic qui se produit à chaque période et on les compte
 
-def  peak_counting_base(data_in, t_sig, thr):
+def peak_counting_base(data_in, t_sig, thr):
     is_peak = False
     peak_counter = 0
     i = 0
@@ -67,8 +69,21 @@ Malgré leur simplicité, ces méthodes ne devraient pas être impactés par l'i
 
 # ! Ces fonctions modifient l'array in-place !
 
-def normalize(data_in):
+""" la relecture de ce papier m'indique qu'ils utilisent une normalisation centrée-réduite 
+https://www.researchgate.net/publication/312542383_Shannon's_Energy_Based_Algorithm_in_ECG_Signal_Processing
+Dans un contexte temps réel il faudrait attendre un certain temps de calibration pour obtenir des valeurs de normalisation
+
+Si j'arrête de ramener les données entre 0 et 1 les valeurs n'ont absolument plus rien à voir 
+(et ont une énergie négative...) je soupçonne un problème de math avec logarithme dans le traitement SE.
+
+Avec des tests, cette normalisation n'a pas l'air d'améliorer les résultats (au contraire elle introduit du bruit au
+début de l'enregistrement ???) --> pas gardé
+"""
+def max_normalisation(data_in):
     data_in = data_in / np.max(data_in)
+    return data_in
+def normalize(data_in):
+    data_in = data_in - np.mean(data_in) / np.std(data_in)
     return data_in
 
 # * Premières étapes de filtrage
@@ -118,7 +133,7 @@ reconstitution = irfft(data_fft)
 
 n = 3
 Tdecimate = Ts*3
-decimated = normalize(decimation(reconstitution, n))
+decimated = max_normalisation(decimation(reconstitution, n))
 
 
 tdecimate = np.arange(0, Tdecimate*len(decimated), Tdecimate)
@@ -166,6 +181,7 @@ def zero_phase(data_in, coeff):
 coeffs_filtre = butter_coeff()
 
 data = se(decimated)
+# data = normalize(data) # centrage réduction
 data = zero_phase(data, coeffs_filtre)
 
 plt.plot(tdecimate, data)
@@ -215,19 +231,19 @@ def find_windows(data_in):
 
     return indexes
 
-windows = find_windows(data)
+# windows = find_windows(data)
+#
+# plt.plot(np.arange(0, 1, 0.05), [np.quantile(data, k) for k in np.arange(0, 1, 0.05)])
+# plt.show()
 
-plt.plot(np.arange(0, 1, 0.05), [np.quantile(data, k) for k in np.arange(0, 1, 0.05)])
-plt.show()
+# fig, ax = plt.subplots(figsize=(10, 4))
+# ax.plot(data, label="signal")
+# for i, (start, end) in enumerate(windows):
+#     ax.axvspan(start, end, color="tab:orange", alpha=0.3, label="intervalle" if i == 0 else None)
+#
+# plt.show()
 
-fig, ax = plt.subplots(figsize=(10, 4))
-ax.plot(data, label="signal")
-for i, (start, end) in enumerate(windows):
-    ax.axvspan(start, end, color="tab:orange", alpha=0.3, label="intervalle" if i == 0 else None)
-
-plt.show()
-
-def noise_threshold(env, k=1.5):
+def noise_threshold(env, k=3):
     med = np.median(env)
     mad = np.median(np.abs(env - med))
     return med + k * 1.4826 * mad      # 1.4826 : MAD -> écart-type si gaussien
@@ -255,3 +271,72 @@ for i, (start, end) in enumerate(windows):
     ax.axvspan(start, end, color="tab:orange", alpha=0.3, label="intervalle" if i == 0 else None)
 
 plt.show()
+
+
+""" 
+We tried to get precise windows of all peaks, let's focus on analysis of the specific window to label it. 
+
+Les fft de chaque pic sont presque identiques
+"""
+
+# peak_s1 = windows[0]
+#
+# data_fft = rfft(data[peak_s1[0]:peak_s1[1]])
+# data_fft_idx = rfftfreq(data[peak_s1[0]:peak_s1[1]].size, d=1/fs)
+#
+# plt.yscale("log")
+# plt.plot(data_fft_idx, np.abs(data_fft))
+# plt.show()
+#
+# peak_s2 = windows[1]
+#
+# data_fft = rfft(data[peak_s2[0]:peak_s2[1]])
+# data_fft_idx = rfftfreq(data[peak_s2[0]:peak_s2[1]].size, d=1/fs)
+#
+# plt.yscale("log")
+# plt.plot(data_fft_idx, np.abs(data_fft))
+# plt.show()
+
+
+def plot_stft(x, fs, win_s=0.05, overlap=0.9, fmax=400, db_range=60, events=None):
+    """
+    x        : signal (brut ou décimé), fs : sa fréquence d'échantillonnage
+    win_s    : durée de la fenêtre de Hann (compromis temps/fréquence)
+    overlap  : recouvrement entre fenêtres (0 à 1)
+    fmax     : fréquence max affichée (Hz)
+    db_range : dynamique affichée sous le max (dB)
+    events   : optionnel, liste d'événements du tracker (dicts avec "label" et "t")
+    """
+    nperseg = int(win_s * fs)
+    hop = max(1, int(nperseg * (1 - overlap)))
+    SFT = ShortTimeFFT(hann(nperseg, sym=False), hop=hop, fs=fs,
+                       mfft=4 * nperseg, scale_to="magnitude")
+
+    Sx = SFT.stft_detrend(x, detr="constant")       # retire la moyenne de chaque segment
+    mag_db = 20 * np.log10(np.abs(Sx) + 1e-12)
+    vmax = mag_db[SFT.f <= fmax].max()              # dynamique calée sur la bande affichée
+
+    fig, ax = plt.subplots(figsize=(11, 4))
+    im = ax.imshow(mag_db, origin="lower", aspect="auto", extent=SFT.extent(len(x)),
+                   cmap="magma", vmin=vmax - db_range, vmax=vmax)
+    fig.colorbar(im, ax=ax, label="Magnitude (dB)")
+    ax.set_ylim(0, fmax)
+    ax.set_xlim(0, len(x) / fs)
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel("Frequency (Hz)")
+
+    colors = {"S1": "tab:red", "S2": "tab:green", "S3": "tab:cyan"}
+    for ev in events or []:
+        if ev["label"] in colors:
+            ax.axvline(ev["t"], color=colors[ev["label"]], lw=0.8, alpha=0.8)
+            ax.text(ev["t"], fmax * 0.95, ev["label"], color=colors[ev["label"]],
+                    ha="center", va="top", fontsize=8)
+    plt.tight_layout()
+    plt.ylim(top=120)
+    plt.show()
+
+plot_stft(data, 1/Tdecimate)
+
+"""
+Une autre méthode de détection de pic pourrait être de regarder la durée d'une forte amplitude +
+"""
